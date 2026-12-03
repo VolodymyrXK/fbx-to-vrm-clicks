@@ -17,5 +17,6 @@
   "config.language.title": "Язык плагина (сообщения ассистенту)",
   "config.language.auto": "Как в Astra",
   "config.language.ru": "Русский",
-  "config.language.en": "English"
+  "config.language.en": "English",
+  "ui.editor.label": "3D-редактор"
 }

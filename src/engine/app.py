@@ -13,7 +13,16 @@ import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import converter
+# Our own modules live next to this file, also when the Python runs isolated (._pth / PYTHONSAFEPATH).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Log lines carry Cyrillic and Japanese names: never let a console code page turn them into a crash.
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+import converter  # noqa: E402
 
 
 def resource_dir():
@@ -47,11 +56,86 @@ DIALOGS = queue.Queue()  # (kind, kwargs, result_queue) executed on the main thr
 def ask_dialog(kind, **kw):
     rq = queue.Queue()
     DIALOGS.put((kind, kw, rq))
-    return rq.get()
+    r = rq.get()
+    if isinstance(r, Exception):
+        raise r
+    return r
+
+
+# file filters: (title, pattern) pairs shared by tkinter and the Windows dialogs
+_FILTERS = {
+    "open": [("Модели и архивы", "*.pmx *.pmd *.fbx *.vrm *.zip *.rar *.7z"), ("PMX", "*.pmx"), ("PMD", "*.pmd"),
+             ("FBX", "*.fbx"), ("VRM", "*.vrm"), ("Архивы", "*.zip *.rar *.7z"), ("Все файлы", "*.*")],
+    "save": [("VRM", "*.vrm")],
+    "exe": [("Программы", "*.exe"), ("Все файлы", "*.*")],
+    "template_save": [("Шаблон настроек", "*.json")],
+    "template_open": [("Шаблон настроек", "*.json"), ("Все файлы", "*.*")],
+}
+_TITLES = {"open": "Открыть модель", "save": "Сохранить VRM", "exe": "Программа для просмотра VRM",
+           "template_save": "Сохранить шаблон настроек", "template_open": "Применить шаблон настроек"}
+
+
+def _win_dialog(kind, kw):
+    """Standard Windows dialogs through ctypes (comdlg32 / shell32) for Pythons without tkinter."""
+    import ctypes
+    from ctypes import wintypes as W
+    if kind == "folder":
+        class BROWSEINFOW(ctypes.Structure):
+            _fields_ = [("hwndOwner", W.HWND), ("pidlRoot", ctypes.c_void_p), ("pszDisplayName", W.LPWSTR),
+                        ("lpszTitle", W.LPCWSTR), ("ulFlags", W.UINT), ("lpfn", ctypes.c_void_p),
+                        ("lParam", W.LPARAM), ("iImage", ctypes.c_int)]
+        shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
+        shell32.SHBrowseForFolderW.restype = ctypes.c_void_p
+        shell32.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, W.LPWSTR]
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoInitialize(None)
+        name = ctypes.create_unicode_buffer(260)
+        bi = BROWSEINFOW(None, None, name, kw.get("title") or "Папка для VRM", 0x0001 | 0x0040, None, 0, 0)
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))  # BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        if not pidl:
+            return None
+        out = ctypes.create_unicode_buffer(32768)
+        ok = shell32.SHGetPathFromIDListW(pidl, out)
+        ole32.CoTaskMemFree(pidl)
+        return out.value if ok and out.value else None
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [("lStructSize", W.DWORD), ("hwndOwner", W.HWND), ("hInstance", W.HINSTANCE),
+                    ("lpstrFilter", W.LPCWSTR), ("lpstrCustomFilter", W.LPWSTR), ("nMaxCustFilter", W.DWORD),
+                    ("nFilterIndex", W.DWORD), ("lpstrFile", W.LPWSTR), ("nMaxFile", W.DWORD),
+                    ("lpstrFileTitle", W.LPWSTR), ("nMaxFileTitle", W.DWORD), ("lpstrInitialDir", W.LPCWSTR),
+                    ("lpstrTitle", W.LPCWSTR), ("Flags", W.DWORD), ("nFileOffset", W.WORD),
+                    ("nFileExtension", W.WORD), ("lpstrDefExt", W.LPCWSTR), ("lCustData", W.LPARAM),
+                    ("lpfnHook", ctypes.c_void_p), ("lpTemplateName", W.LPCWSTR), ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", W.DWORD), ("FlagsEx", W.DWORD)]
+    save = kind in ("save", "template_save")
+    flt = "".join("%s (%s)\0%s\0" % (t, p, p.replace(" ", ";")) for t, p in _FILTERS.get(kind, [])) + "\0"
+    buf = ctypes.create_unicode_buffer(32768)
+    init = kw.get("initialfile") or ("шаблон.json" if kind == "template_save" else "")
+    if init:
+        buf.value = init[:32000]
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.lpstrFilter = flt
+    ofn.nFilterIndex = 1
+    ofn.lpstrFile = ctypes.cast(buf, W.LPWSTR)
+    ofn.nMaxFile = len(buf)
+    ofn.lpstrInitialDir = kw.get("initialdir") or None
+    ofn.lpstrTitle = _TITLES.get(kind)
+    ofn.lpstrDefExt = {"save": "vrm", "template_save": "json"}.get(kind)
+    # OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST (+ FILEMUSTEXIST to open, OVERWRITEPROMPT to save)
+    ofn.Flags = 0x00080000 | 0x00000008 | 0x00000800 | (0x00000002 if save else 0x00001000)
+    fn = ctypes.windll.comdlg32.GetSaveFileNameW if save else ctypes.windll.comdlg32.GetOpenFileNameW
+    return buf.value if fn(ctypes.byref(ofn)) and buf.value else None
 
 
 def run_dialog(kind, kw):
-    import tkinter as tk
+    try:
+        import tkinter as tk
+    except ImportError:  # e.g. an embedded Python without Tk
+        if os.name == "nt":
+            return _win_dialog(kind, kw)
+        raise RuntimeError("Окно выбора файла недоступно (нет tkinter). Перетащите файл в окно редактора.")
     from tkinter import filedialog
     root = tk.Tk()
     root.withdraw()
@@ -113,9 +197,9 @@ def settings_kwargs(st):
         strip_hidden=bool(st.get("strip_hidden", False)),
         tex_quality="best" if st.get("tex_quality") == "best" else "normal",
         bone_lang=st.get("bone_lang") if st.get("bone_lang") in ("orig", "ru", "en") else None,
-        upscale_dir=upscale_dir(upscale_model(st.get("upscale"))) if st.get("upscale") else None,
+        upscale_dir=None,  # AI upscaling is off in the plugin (no downloads at run time)
         tex_sharpen=min(1.0, max(0.0, _num(st.get("tex_sharpen", 0), 0.0))),
-        overrides={k: st.get(k) for k in ("humanoid", "materials", "chains", "presets", "renames", "splits", "body_fill") if st.get(k)},
+        overrides={k: st.get(k) for k in ("humanoid", "materials", "chains", "presets", "renames", "splits", "body_fill", "colliders", "collider_add") if st.get(k)},
     )
 
 
@@ -722,6 +806,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if not self._trusted():
             return self.send(403, {"error": "forbidden"})
+        if path.startswith("/api/wardrobe/"):  # no wardrobe in the plugin
+            return self.send(404, {"error": "unknown"})
         if path == "/":
             path = "/index.html"
         if path == "/api/vrm":
@@ -796,6 +882,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(req, dict):
             req = {}
         path = self.path.split("?")[0]
+        if path.startswith("/api/wardrobe/"):  # no wardrobe in the plugin
+            return self.send(404, {"error": "unknown"})
         try:
             if path == "/api/ping":
                 S.last_ping = time.time()
@@ -976,6 +1064,8 @@ class Handler(BaseHTTPRequestHandler):
                     reveal(out)
                 return self.send(200, {"launched": exe, "vrm": out})
             if path == "/api/upscale":
+                # not in the plugin: it would download a third-party tool at run time
+                return self.send(410, {"error": "ИИ-улучшение текстур в этой версии отключено"})
                 if not S.src:
                     return self.send(400, {"error": "Модель не открыта"})
                 logs = []
@@ -1093,7 +1183,7 @@ def main(files=None, port=0, open_ui=True, headless_timeout=None):
             kind, kw, rq = DIALOGS.get(timeout=1.0)
         except queue.Empty:
             # window closed -> no pings
-            limit = headless_timeout or 20
+            limit = headless_timeout or 150  # hidden tabs get throttled timers (a ping a minute)
             if time.time() - S.last_ping > limit and open_ui:
                 break
             continue
@@ -1101,9 +1191,9 @@ def main(files=None, port=0, open_ui=True, headless_timeout=None):
             break
         try:
             rq.put(run_dialog(kind, kw))
-        except Exception:
+        except Exception as e:
             traceback.print_exc()
-            rq.put(None)
+            rq.put(e if isinstance(e, RuntimeError) else RuntimeError("Не удалось открыть окно выбора файла: %s" % e))
     srv.shutdown()
 
 

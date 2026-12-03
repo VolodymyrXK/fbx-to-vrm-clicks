@@ -9,7 +9,7 @@ import { FitGuides } from './fitguides.js';
 const DEFAULTS = () => ({
   scale: 0.08, tpose: true, spring: true, outline: false, custom_blendshapes: true,
   max_texture: 2048, physics: 'soft', meta: { title: '', author: '' },
-  humanoid: {}, materials: {}, chains: {}, presets: {}, renames: {}, splits: {}, body_fill: [], wardrobe: [], ru_names: false, bone_lang: 'orig', tex_quality: 'normal', tex_sharpen: 0, upscale: false, repair: false, anime_face: true, target_mb: 0, strip_hidden: false,
+  humanoid: {}, materials: {}, chains: {}, colliders: {}, presets: {}, renames: {}, splits: {}, body_fill: [], wardrobe: [], ru_names: false, bone_lang: 'orig', tex_quality: 'normal', tex_sharpen: 0, upscale: false, repair: false, anime_face: true, target_mb: 0, strip_hidden: false,
 });
 const app = {
   settings: DEFAULTS(), info: null, vrm: null, gltf: null, nodes: [],
@@ -75,6 +75,8 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x202330);
 const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 100);
+app.camera = camera;  // read by tests / tools
+setTimeout(() => { app._colSpheres = colSpheres; app._rebuild = rebuild; }, 0);  // for tests
 camera.position.set(0, 1.2, 4);
 const controls = new OrbitControls(camera, canvas);
 controls.target.set(0, 0.9, 0);
@@ -86,6 +88,11 @@ const grid = new THREE.GridHelper(4, 16, 0x3b4152, 0x2b2f3b); scene.add(grid);
 const helperRoot = new THREE.Group(); helperRoot.renderOrder = 10000; scene.add(helperRoot);
 const jointHelpers = new THREE.Group(); const colliderHelpers = new THREE.Group();
 helperRoot.add(jointHelpers, colliderHelpers);
+// the collider picked in "Physics → Colliders": drawn on top of everything, follows the bones
+const colSelHelpers = new THREE.Group(); colSelHelpers.renderOrder = 999; helperRoot.add(colSelHelpers);
+const colSelGeo = new THREE.SphereGeometry(1, 24, 16);
+const colSelFill = new THREE.MeshBasicMaterial({ color: 0xff3d71, transparent: true, opacity: 0.28, depthTest: false, depthWrite: false });
+const colSelWire = new THREE.MeshBasicMaterial({ color: 0xff3d71, wireframe: true, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false });
 jointHelpers.visible = false; colliderHelpers.visible = false;
 const selRoot = new THREE.Group(); scene.add(selRoot);
 const pivot = new THREE.Group(); scene.add(pivot);  // spins the model in 'spin' test
@@ -101,7 +108,7 @@ const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 1 / 20);
   const t = clock.elapsedTime;
-  if (app.vrm) { pose(app.vrm, t, dt); app.vrm.update(dt); updateSelection(t); if (app.tab === 'bones') updateSkeleton(); fitGuides.update(); }
+  if (app.vrm) { pose(app.vrm, t, dt); app.vrm.update(dt); updateSelection(t); updateColSel(); if (app.tab === 'bones') updateSkeleton(); fitGuides.update(); }
   updateBALabels();
   if (app.orig && app.showOrig) {  // "before": the same motion
     origRoot.rotation.y = pivot.rotation.y;
@@ -296,7 +303,7 @@ function fitCamera() {
 }
 
 async function applyInfo(info, fit = false) {
-  app.info = info;
+  app.info = info; app._colAxis = null;  // recalibrated against the new file
   $('#btnSave').disabled = !info.has_vrm;
   const m = info.model || {};
   $('#status').textContent = info.has_vrm
@@ -345,6 +352,7 @@ function snapshot() {
 }
 const future = [];  // redo stack
 addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && app.colAdd) { colAddMode(false); return; }
   if (!(e.ctrlKey || e.metaKey) || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return;
   const k = e.key.toLowerCase();
   const redo = (k === 'z' && e.shiftKey) || k === 'y';
@@ -674,6 +682,16 @@ canvas.addEventListener('pointerup', e => {
     if (b) selectBoneNode(b); else select(null);
     return;
   }
+  if (app.tab === 'physics' && app.colAdd) {
+    if (hit) colAddAt(hit, ray); else toast('Мимо модели — кликните по телу. Esc — отмена.', true);
+    return;
+  }
+  if (app.tab === 'physics' && $('#showColliders').checked) {
+    // colliders are shown: a click on one of their spheres picks exactly that collider (it is inside the body,
+    // so the surface in front of it does not count)
+    const ch = colliderAt(ray);
+    if (ch) { pickCollider(ch.id, ch.k); return; }
+  }
   if (app.tab === 'physics') {
     // a joint dot counts only when it is not hidden behind the surface that was clicked
     let jn = joint;
@@ -968,6 +986,7 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { setTa
 function setTab(tab) {
   if (tab === 'settings' || tab === 'log') tab = 'more';
   const prev = app.tab;
+  if (app.colAdd && tab !== 'physics') { app.colAdd = false; canvas.style.cursor = ''; }
   app.tab = tab; renderTabs(); renderPanel(); applyTabView(prev);
 }
 
@@ -1577,7 +1596,7 @@ function partsPanel() {
     }
     out.push(h('div', { class: 'cat' }, head, list));
   }
-  out.push(h('details', { class: 'sec', open: app.openQuality }, h('summary', { onclick: () => { app.openQuality = !app.openQuality; } }, 'Качество картинки: текстуры, ✨ ИИ-улучшение, тени лица'), ...qualitySection()));
+  out.push(h('details', { class: 'sec', open: app.openQuality }, h('summary', { onclick: () => { app.openQuality = !app.openQuality; } }, 'Качество картинки: текстуры, резкость, тени лица'), ...qualitySection()));
   return out;
 }
 function qualitySection() {
@@ -1592,22 +1611,7 @@ function qualitySection() {
     h('div', { class: 'ends' }, h('span', {}, '◂ как в исходнике'), h('span', {}, 'очень чётко ▸'))));
   const sharpRow = out[out.length - 1].querySelector('input');
   sharpRow.addEventListener('change', () => rebuild(0));
-  app.upModel ||= (s.upscale === 'best' ? 'best' : 'fast');
-  out.push(h('div', { class: 'row' }, h('label', {}, 'Нейросеть'),
-    selectEl({ fast: 'Быстрая (аниме, x2–x4)', best: 'Максимальное качество (аниме-рисунок, медленнее)' }, app.upModel,
-      (v) => { app.upModel = v; if (s.upscale) { s.upscale = v; rebuild(0); } })));
-  const upBtn = h('button', { class: 'accent', onclick: async () => {
-    setBusy(true, 'ИИ-улучшение текстур (Real-ESRGAN)… при первом запуске скачивается ~45 МБ');
-    try {
-      const r = await api('/api/upscale', { model: app.upModel });
-      s.upscale = app.upModel; rebuild(0);
-      toast(`Улучшено текстур: ${r.done}` + (r.skipped ? `, пропущено крупных (≥2048 px): ${r.skipped}` : ''), false, 7000);
-    } catch (e) { toast(e.message, true, 9000); }
-    setBusy(false);
-  } }, '✨ Улучшить текстуры (ИИ)');
-  out.push(h('div', { class: 'btns' }, upBtn,
-    s.upscale ? check('использовать улучшенные', true, (v) => { s.upscale = v; rebuild(0); }) : null));
-  out.push(h('div', { class: 'note' }, 'Нейросеть Real-ESRGAN увеличивает мелкие текстуры в 2–4 раза с дорисовкой деталей; края прозрачных частей (кончики волос, кружево, ресницы) тоже увеличиваются нейросетью — без размытой каймы. Нужна видеокарта с Vulkan; результат запоминается и для других моделей с теми же текстурами. Без видеокарты помогает «Резкость текстур».'));
+  // AI upscaling (downloads a tool at run time) is not part of the plugin: everything works offline.
   out.push(h('div', { class: 'row' }, h('label', {}, ''), check('Плоские аниме-тени на лице', s.anime_face !== false, (v) => { s.anime_face = v; rebuild(0); })));
   out.push(h('div', { class: 'row' }, h('label', {}, ''), check('Контур как в MMD (толщина и цвет из PMX)', s.outline, (v) => { s.outline = v; rebuild(0); })));
   return out;
@@ -1663,6 +1667,248 @@ function matEditor(m) {
     h('div', { class: 'btns' }, h('button', { onclick: () => { delete app.settings.materials[m.name]; rebuild(); } }, 'Сбросить к авто')));
 }
 
+// ------------------------------------------------------------------ colliders (Physics tab)
+const COL_PARTS = { head: 'Голова', neck: 'Шея', torso: 'Тело', arms: 'Руки', legs: 'Ноги', other: 'Другое' };
+function colOv(id) { app.settings.colliders ||= {}; return app.settings.colliders[id] || (app.settings.colliders[id] = {}); }
+function colTidy(id) {
+  const o = app.settings.colliders?.[id]; if (!o) return;
+  if (o.scale !== undefined && Math.abs(o.scale - 1) < 1e-3) delete o.scale;
+  for (const k of ['dx', 'dy', 'dz']) if (o[k] !== undefined && Math.abs(o[k]) < 1e-4) delete o[k];
+  if (!o.off) delete o.off;
+  if (o.skip && !o.skip.length) delete o.skip;
+  if (!Object.keys(o).length) delete app.settings.colliders[id];
+}
+function colMirror(id) {
+  if (!mirrorEdits) return null;
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const swap = (str, a, b) => str.replace(new RegExp(esc(a), 'g'), '\u0000').replace(new RegExp(esc(b), 'g'), a).replace(/\u0000/g, b);
+  for (const [a, b] of [['左', '右'], ['_L_', '_R_'], ['_l_', '_r_'], ['Left', 'Right'], ['left', 'right'],
+                        ['L_', 'R_'], ['_L', '_R'], ['.L', '.R'], ['_l', '_r'], [' L ', ' R ']]) {
+    if (!id.includes(a) && !id.includes(b)) continue;
+    const x = swap(id, a, b);
+    if (x !== id && (app.info.colliders || []).some(c => c.id === x)) return x;
+  }
+  return null;
+}
+// one change, also on the other side when "change left and right together" is on (x mirrored)
+function colSet(id, key, val) {
+  for (const [cid, sign] of [[id, 1], [colMirror(id), -1]]) {
+    if (!cid) continue;
+    const o = colOv(cid);
+    if (val === undefined) delete o[key]; else o[key] = key === 'dx' ? val * sign : val;
+    colTidy(cid);
+  }
+}
+function colEdited(id, delay = 350) { colTidy(id); rebuild(delay); }
+// ---- adding a collider: a click on the body puts a sphere there, on the body bone under the cursor
+function colAddMode(on) {
+  app.colAdd = !!on;
+  canvas.style.cursor = on ? 'crosshair' : '';
+  if (on) toast('Кликните по телу модели там, где нужен коллайдер. Esc — отмена.', false, 6000);
+  renderPanel();
+}
+// the bone a new collider goes on: the clicked skin's bone, or the first body (non-physics) bone above it
+function colBodyBone(b) {
+  const inChain = (i) => (app.info.chains || []).some(c => c.nodes.includes(i));
+  for (let o = b; o; o = o.parent) {
+    const i = app.nodes.indexOf(o);
+    if (i >= 0 && !inChain(i)) return i;
+  }
+  return -1;
+}
+function colAddAt(hit, rayIn) {
+  const b = skinBoneAt(hit);
+  const ni = b ? colBodyBone(b) : -1;
+  if (ni < 0 || !app.info.bones_bp?.[ni]) { toast('Здесь нет кости тела — кликните по коже или одежде на теле.', true); return; }
+  const node = app.nodes[ni];
+  const bb = app.info.bones_bp;
+  const ys = bb.map(p => p[1]), H = Math.max(0.5, Math.max(...ys) - Math.min(...ys));
+  const r = +(0.03 * H).toFixed(4);
+  // centre: a little inside the surface, along the view ray
+  const c = hit.point.clone().addScaledVector(rayIn.ray.direction, r * 0.7);
+  const loc = node.worldToLocal(c);
+  // bone space -> the converter's space: same axes in VRM 0.x files, x and z turned around in VRM 1.0
+  if (!app._colAxis) for (const cc of app.info.colliders || []) { colSpheres(cc); if (app._colAxis) break; }
+  const [sx, sz] = app._colAxis || ((app.info.vrm_version ?? app.settings.vrm_version) === 1 ? [-1, -1] : [1, 1]);
+  const p0 = bb[ni];
+  // stored in the VRM 0.x frame (the converter turns it for VRM 1.0), so switching the version keeps the place
+  const fz = (app.info.vrm_version ?? app.settings.vrm_version) === 1 ? -1 : 1;
+  const pos = [fz * (p0[0] + sx * loc.x), p0[1] + loc.y, fz * (p0[2] + sz * loc.z)].map(v => +v.toFixed(5));
+  const id = 'u' + Date.now().toString(36);
+  app.settings.collider_add ||= [];
+  app.settings.collider_add.push({ id, bone: app.info.bones_src?.[ni] ?? '', node: ni, pos, r });
+  app.colAdd = false; canvas.style.cursor = '';
+  app.colOpen = true; app.colSel = '+' + id; app.colSph = null;
+  rebuild(0);
+  toast('Коллайдер добавлен — настройте размер и положение в списке.');
+}
+function colRemoveUser(id) {  // id without the "+"
+  app.settings.collider_add = (app.settings.collider_add || []).filter(a => a.id !== id);
+  if (!app.settings.collider_add.length) delete app.settings.collider_add;
+  delete app.settings.colliders?.['+' + id];
+  if (app.colSel === '+' + id) app.colSel = null;
+  rebuild(0);
+}
+// three-vrm collider objects of one of our colliders, sphere by sphere: same bone, same radius, same offset
+// (VRM 1.0 files are turned around: x and z flipped)
+function colSpheres(c) {
+  const node = app.nodes[c.node], mgr = app.vrm?.springBoneManager;
+  if (!node || !mgr || c.off) return [];
+  const objs = mgr.colliders.filter(o => o.parent === node && o.shape?.offset);
+  const np = c.node_pos || [0, 0, 0], out = [];
+  const near = (v, d) => Math.abs(v.x - d[0]) < 1e-4 && Math.abs(v.y - d[1]) < 1e-4 && Math.abs(v.z - d[2]) < 1e-4;
+  // a VRM 1.0 capsule stands for a row of our spheres: one of them is on its segment
+  const onSeg = (a, b, d) => {
+    const ab = new THREE.Vector3().subVectors(b, a), L2 = ab.lengthSq();
+    const ad = new THREE.Vector3(d[0], d[1], d[2]).sub(a);
+    const t = L2 > 0 ? ad.dot(ab) / L2 : 0;
+    return t > -1e-3 && t < 1 + 1e-3 && ad.sub(ab.multiplyScalar(t)).length() < 1e-4;
+  };
+  (c.spheres || []).forEach((sp, i) => {
+    const d0 = [sp[0] - np[0], sp[1] - np[1], sp[2] - np[2]];
+    for (const d of [d0, [-d0[0], d0[1], -d0[2]], [d0[0], d0[1], -d0[2]], [-d0[0], d0[1], d0[2]]]) {  // VRM 0.x / 1.0 axis conventions
+      const o = objs.find(o => Math.abs(o.shape.radius - sp[3]) < 1e-5 &&
+        (near(o.shape.offset, d) || (o.shape.tail && onSeg(o.shape.offset, o.shape.tail, d))));
+      if (o) {
+        out.push({ obj: o, k: (c.sphere_ids || [])[i] ?? i, local: new THREE.Vector3(...d) });
+        // remember how this file's bone space relates to the converter's (x / z signs), for added colliders
+        if (Math.abs(d0[0]) > 1e-3 && Math.abs(d0[2]) > 1e-3) app._colAxis = [Math.sign(d[0] / d0[0]), Math.sign(d[2] / d0[2])];
+        break;
+      }
+    }
+  });
+  return out;
+}
+const _cv = new THREE.Vector3(), _cs = new THREE.Vector3(), _cq = new THREE.Quaternion(), _cp = new THREE.Vector3();
+function sphereWorld(o, local) {  // -> [center, radius] in the scene
+  o.updateWorldMatrix(true, false);
+  o.matrixWorld.decompose(_cp, _cq, _cs);
+  return [_cv.copy(local || o.shape.offset).applyMatrix4(o.matrixWorld).clone(), o.shape.radius * _cs.x];
+}
+function updateColSel() {
+  colSelHelpers.visible = false;
+  if (app.tab !== 'physics' || !app.colSel || !app.info?.colliders) return;
+  const c = app.info.colliders.find(x => x.id === app.colSel);
+  if (!c || c.off) return;
+  const sps = colSpheres(c);
+  while (colSelHelpers.children.length < sps.length * 2) {
+    const a = new THREE.Mesh(colSelGeo, colSelFill.clone()), b = new THREE.Mesh(colSelGeo, colSelWire.clone());
+    a.renderOrder = b.renderOrder = 999; colSelHelpers.add(a, b);
+  }
+  colSelHelpers.children.forEach((m, i) => { m.visible = i < sps.length * 2; });
+  sps.forEach(({ obj, k, local }, i) => {
+    const [p, r] = sphereWorld(obj, local);
+    const picked = app.colSph == null || app.colSph === k;
+    const fill = colSelHelpers.children[2 * i], wire = colSelHelpers.children[2 * i + 1];
+    fill.material.opacity = picked ? 0.32 : 0.08; wire.material.opacity = picked ? 0.95 : 0.3;
+    for (const m of [fill, wire]) { m.position.copy(p); m.scale.setScalar(r); }
+  });
+  colSelHelpers.visible = sps.length > 0;
+}
+// a click in the preview: the collider sphere under the cursor (nearest along the ray), or null
+function colliderAt(rayIn) {
+  let best = null;
+  for (const c of app.info?.colliders || []) {
+    for (const { obj, k, local } of colSpheres(c)) {
+      const [p, r] = sphereWorld(obj, local);
+      const t = rayIn.ray.origin.clone().sub(p);
+      const b = t.dot(rayIn.ray.direction), cc = t.lengthSq() - r * r, disc = b * b - cc;
+      if (disc < 0) continue;
+      const dist = -b - Math.sqrt(disc);
+      if (dist < 0) continue;
+      if (!best || dist < best.dist) best = { id: c.id, k, dist };
+    }
+  }
+  return best;
+}
+function pickCollider(id, k) {
+  app.colOpen = true; app.colSel = id; app.colSph = k;
+  if (app.tab !== 'physics') { app.tab = 'physics'; }
+  renderPanel();
+  requestAnimationFrame(() => document.querySelector('#panel .colrow.sel')?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
+}
+function colName(id) {
+  const C = app.info?.colliders || [], c = C.find(x => x.id === id);
+  if (!c) return id;
+  if (c.user) return '➕ ' + (c.human ? hbLabel(c.human) : ru(c.bone)) + ' · ваш ' + (C.filter(x => x.user).indexOf(c) + 1);
+  return (c.human ? hbLabel(c.human) : ru(c.bone)) + (C.filter(x => x.bone === c.bone).length > 1 ? ' · ' + (+c.id.split('#').pop() + 1) : '');
+}
+function collidersSection() {
+  const C = app.info.colliders || [];
+  const ovs = app.settings.colliders || {};
+  const nOff = C.filter(c => c.off).length, nEd = Object.keys(ovs).filter(k => k !== '*').length;
+  const det = h('details', { class: 'sec', open: !!app.colOpen, ontoggle: (e) => {
+    app.colOpen = e.target.open;
+    const sc = $('#showColliders');  // editing colliders = seeing them; and clicks on them pick them
+    if (e.target.open && !sc.checked) { sc.checked = true; sc.dispatchEvent(new Event('change')); }
+  } },
+    h('summary', {}, `🛡 Коллайдеры — чем тело отталкивает волосы и одежду (${C.length}${nOff ? `, удалено ${nOff}` : ''})`));
+  if (!C.length && !(app.info.chains || []).length) { det.append(h('div', { class: 'muted' }, 'Коллайдеров нет: у модели нет физики волос и одежды.')); return det; }
+  det.append(h('div', { class: 'note' }, 'Программа сама ставит «шарики» на тело. Здесь их можно уменьшить, увеличить, сдвинуть или удалить. ' +
+    'Кликните по шарику на модели — он выделится здесь в списке; выбранный подсвечивается на модели красным. Удаление касается только выбранного. Если пряди проходят сквозь тело — увеличьте шарик, если торчат в стороны или «висят в воздухе» — уменьшите или удалите.'));
+  det.append(h('div', { class: 'btns' },
+    h('button', { class: app.colAdd ? 'primary on' : 'primary', title: 'Потом кликните по телу модели — там появится новый шар',
+      onclick: () => colAddMode(!app.colAdd) }, app.colAdd ? '✖ Отменить добавление' : '➕ Добавить коллайдер'),
+    h('button', { onclick: () => { const c = $('#showColliders'); c.checked = !c.checked; c.dispatchEvent(new Event('change')); } }, 'Показать / скрыть все коллайдеры'),
+    nEd || ovs['*'] || app.settings.collider_add?.length ? h('button', { onclick: () => { if (!confirm('Сбросить все правки коллайдеров и удалить добавленные вами?')) return; app.settings.colliders = {}; delete app.settings.collider_add; app.colSel = null; rebuild(0); } }, 'Сбросить все правки') : null));
+  const all = Math.min(4, Math.max(0.1, +(ovs['*']?.scale ?? 1) || 1));
+  det.append(slider('Размер всех', all, 0.3, 2, 0.05, (v) => { colOv('*').scale = v; colEdited('*'); }, (x) => '×' + (+x).toFixed(2),
+    { lo: 'тоньше', hi: 'толще', hint: 'Общий множитель размера всех коллайдеров' }));
+  const byPart = {};
+  for (const c of C) (byPart[c.part] ||= []).push(c);
+  for (const part of Object.keys(COL_PARTS)) {
+    const cs = byPart[part]; if (!cs) continue;
+    det.append(h('div', { class: 'subhead' }, `${COL_PARTS[part]} (${cs.length})`));
+    for (const c of cs) {
+      const sel = app.colSel === c.id;
+      const name = colName(c.id);
+      const cm = (c.radius * (c.off ? 1 : (all * (c.scale || 1))) * 100).toFixed(1);
+      const left = c.n - (c.skip || []).length, pl = (n) => n % 10 === 1 && n % 100 !== 11 ? 'шар' : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? 'шара' : 'шаров';
+      const tags = [c.n > 1 ? (left < c.n ? `${left} из ${c.n} ${pl(c.n)}` : `${c.n} ${pl(c.n)}`) : '1 шар', `${cm} см`, c.user ? 'ваш' : c.auto ? 'авто' : 'из модели', c.group < 0 && !c.off ? 'не задействован' : null].filter(Boolean).join(' · ');
+      const row = h('div', { class: 'colrow' + (sel ? ' sel' : '') + (c.off ? ' off' : '') },
+        h('input', { type: 'checkbox', checked: !c.off, title: c.off ? 'Вернуть коллайдер' : 'Удалить коллайдер (пряди перестанут от него отталкиваться)',
+          onclick: (e) => e.stopPropagation(),
+          onchange: (e) => { const o = colOv(c.id); if (e.target.checked) delete o.off; else o.off = true; colEdited(c.id, 0); } }),
+        h('span', { class: 'cname', onclick: () => { app.colSel = sel ? null : c.id; app.colSph = null; renderPanel(); } },
+          h('b', {}, name), h('span', { class: 'muted' }, ' ' + tags)),
+        h('button', { class: 'mini', title: 'Настроить размер и положение', onclick: () => { app.colSel = sel ? null : c.id; app.colSph = null; renderPanel(); } }, sel ? '▾' : '✎'));
+      det.append(row);
+      if (!sel || c.off) continue;
+      const o = ovs[c.id] || {};
+      const cmFmt = (x) => ((+x) * 100).toFixed(1) + ' см';
+      det.append(h('div', { class: 'coledit' },
+        slider('Размер', Math.min(4, Math.max(0.1, +(o.scale ?? 1) || 1)), 0.2, 3, 0.05, (v) => { colSet(c.id, 'scale', v); colEdited(c.id); }, (x) => '×' + (+x).toFixed(2), { lo: 'меньше', hi: 'больше' }),
+        // the preview shows the model facing you: screen right is the model's left (-x in the file's space),
+        // and "forward" (towards you) is -z
+        slider('Влево / вправо', -(o.dx ?? 0), -0.15, 0.15, 0.002, (v) => { colSet(c.id, 'dx', -v); colEdited(c.id); }, cmFmt, { lo: 'влево', hi: 'вправо' }),
+        slider('Вниз / вверх', o.dy ?? 0, -0.15, 0.15, 0.002, (v) => { colSet(c.id, 'dy', v); colEdited(c.id); }, cmFmt, { lo: 'вниз', hi: 'вверх' }),
+        slider('Назад / вперёд', -(o.dz ?? 0), -0.15, 0.15, 0.002, (v) => { colSet(c.id, 'dz', -v); colEdited(c.id); }, cmFmt, { lo: 'назад', hi: 'вперёд' }),
+        c.group < 0 ? h('div', { class: 'note' }, 'Этот коллайдер сейчас не использует ни одна цепочка — правки на модели не будут видны.') : null,
+        colMirror(c.id) ? h('div', { class: 'note' }, `⇆ Размер и положение меняются и у парного «${colName(colMirror(c.id))}» (галочка «Менять левую и правую сторону вместе» ниже). Удаление — только у этого.`) : null,
+        c.n > 1 ? h('div', { class: 'row sph' }, h('label', {}, 'Шары'),
+          ...[...Array(c.n).keys()].map(k => {
+            const gone = (o.skip || []).includes(k);
+            return h('button', { class: 'mini' + (app.colSph === k ? ' on' : '') + (gone ? ' gone' : ''),
+              title: gone ? 'Шар удалён — нажмите, чтобы вернуть' : 'Выбрать этот шар',
+              onclick: () => {
+                if (gone) { const oo = colOv(c.id); oo.skip = oo.skip.filter(x => x !== k); if (!oo.skip.length) delete oo.skip; colEdited(c.id, 0); return; }
+                app.colSph = app.colSph === k ? null : k; renderPanel(); } }, String(k + 1));
+          })) : null,
+        h('div', { class: 'btns' },
+          h('button', { onclick: () => { delete app.settings.colliders?.[c.id]; const m = colMirror(c.id); if (m && app.settings.colliders?.[m]) { for (const k of ['scale', 'dx', 'dy', 'dz']) delete app.settings.colliders[m][k]; colTidy(m); } colEdited(c.id, 0); } }, 'Сбросить этот'),
+          c.n > 1 && app.colSph != null ? h('button', { class: 'danger', onclick: () => {
+            const oo = colOv(c.id); oo.skip = [...new Set([...(oo.skip || []), app.colSph])];
+            if (oo.skip.length >= c.n) { delete oo.skip; oo.off = true; app.colSel = null; }
+            app.colSph = null; colEdited(c.id, 0); } }, `Удалить только шар ${app.colSph + 1}`) : null,
+          h('button', { class: 'danger', onclick: () => {
+            if (c.user) { colRemoveUser(c.id.slice(1)); return; }
+            colOv(c.id).off = true; app.colSel = null; app.colSph = null; colEdited(c.id, 0); } },
+            c.n > 1 ? 'Удалить коллайдер целиком' : 'Удалить коллайдер'))));
+    }
+  }
+  return det;
+}
+
 function physicsPanel() {
   const I = app.info, out = [];
   out.push(h('div', { class: 'row' }, h('label', {}, 'Общий стиль'),
@@ -1686,6 +1932,7 @@ function physicsPanel() {
     h('div', { class: 'note' }, '1) Нажмите «🤖 Автоподбор физики». 2) Включите «коллайдеры» внизу экрана — увидите, чем тело отталкивает пряди. ' +
       '3) Выберите прядь и увеличьте «Толщина пряди» — она будет держаться дальше от тела. 4) Проверьте кнопками «Идёт» и «Кружится».'),
     h('div', { class: 'btns' }, h('button', { onclick: () => { const c = $('#showColliders'); c.checked = !c.checked; c.dispatchEvent(new Event('change')); } }, 'Показать / скрыть коллайдеры'))));
+  out.push(collidersSection());
   out.push(h('div', { class: 'row' }, check('⇆ Менять левую и правую сторону вместе', mirrorEdits, (v) => { mirrorEdits = v; })));
   out.push(h('div', { class: 'note' }, 'Кликните по волосам, юбке или хвосту на модели — цепочка подсветится и откроется в списке. Пряди одной причёски собраны в группы.'));
   if (!I.chains?.length) { out.push(h('div', { class: 'muted' }, 'В модели нет физики.')); return out; }

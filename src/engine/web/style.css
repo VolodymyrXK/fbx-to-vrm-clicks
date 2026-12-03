@@ -247,3 +247,18 @@ button.pick.on { border-color: var(--accent2); background: #4b2a44; }
 .wd-colors { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
 .wd-colors input[type=color] { width: 34px; height: 22px; padding: 0; border: none; background: none; }
 #brushCursor { position: absolute; pointer-events: none; border: 2px solid var(--accent2); border-radius: 50%; display: none; transform: translate(-50%, -50%); }
+
+/* ---- Physics → colliders ---- */
+.subhead { margin: 10px 0 4px; font-weight: 600; opacity: .85; }
+.colrow { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 6px; }
+.colrow:hover { background: rgba(255, 255, 255, .05); }
+.colrow.sel { background: rgba(255, 61, 113, .14); outline: 1px solid rgba(255, 61, 113, .5); }
+.colrow.off .cname { opacity: .45; text-decoration: line-through; }
+.colrow .cname { flex: 1; cursor: pointer; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.colrow .cname .muted { font-size: 11px; }
+button.mini { padding: 1px 8px; min-width: 0; }
+button.danger { color: var(--bad); }
+.coledit { margin: 2px 0 8px 22px; padding: 6px 8px; border-left: 2px solid rgba(255, 61, 113, .6); }
+.row.sph { flex-wrap: wrap; gap: 4px; }
+.row.sph button.on { background: rgba(255, 61, 113, .35); border-color: #ff3d71; }
+.row.sph button.gone { opacity: .45; text-decoration: line-through; }

@@ -324,7 +324,23 @@ def to_vrm1(gltf, vrm0, mesh_nodes, title, author):
         sph = [(np.array([c["offset"]["x"], c["offset"]["y"], -c["offset"]["z"]], float), float(c["radius"]))
                for c in cg["colliders"]]
         idx = []
+        line = False
         if len(sph) >= 2 and max(r for _, r in sph) - min(r for _, r in sph) < 1e-4:
+            # only spheres really in one row, touching or overlapping (a torso grid, or a row with a sphere
+            # removed in the editor, would turn into a capsule over places that had no collider)
+            a, b = sph[0][0], sph[-1][0]
+            ab = b - a
+            L = float(np.linalg.norm(ab))
+            r0 = sph[0][1]
+            if L > 1e-6:
+                u = ab / L
+                off_line = max(float(np.linalg.norm((o - a) - u * float((o - a) @ u))) for o, _ in sph)
+                ts = [float((o - a) @ u) for o, _ in sph]
+                gaps = [t2 - t1 for t1, t2 in zip(ts, ts[1:])]
+                # evenly spaced too: a row with a middle sphere removed has one gap twice as long
+                line = off_line < 0.05 * r0 and all(0 < g_ <= 2.05 * r0 for g_ in gaps) and \
+                    max(gaps) <= 1.5 * min(gaps)
+        if line:
             # spheres in a row with one radius: one capsule covers the gaps between them
             colliders.append({"node": int(cg["node"]), "shape": {"capsule": {
                 "offset": [float(x) for x in sph[0][0]], "radius": sph[0][1],
@@ -1412,6 +1428,55 @@ def _clean_overrides(ov):
                     d[key] = bool(val)
             cc[str(k)] = d
         out["chains"] = cc
+    co = ov.get("colliders")
+    if isinstance(co, dict):
+        cc = {}
+        for k, o in co.items():
+            if not isinstance(o, dict):
+                continue
+            d = {}
+            if o.get("off") is True:
+                d["off"] = True
+            sk = o.get("skip")
+            if isinstance(sk, list):
+                sk = sorted({int(x) for x in sk if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < 64})
+                if sk:
+                    d["skip"] = sk
+            for key, lo, hi in (("scale", 0.1, 4.0), ("dx", -0.5, 0.5), ("dy", -0.5, 0.5), ("dz", -0.5, 0.5)):
+                try:
+                    f = float(o.get(key))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(f):
+                    d[key] = min(hi, max(lo, f))
+            if d:
+                cc[str(k)] = d
+        if cc:
+            out["colliders"] = cc
+    ad = ov.get("collider_add")
+    if isinstance(ad, list):
+        aa, seen = [], set()
+        for a in ad:
+            if len(aa) >= 64:
+                break
+            if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not isinstance(a.get("bone"), str):
+                continue
+            if a["id"][:32] in seen or not isinstance(a.get("pos"), (list, tuple)):
+                continue
+            try:
+                pos = [float(x) for x in a["pos"]][:3]
+                r = float(a.get("r"))
+            except (TypeError, ValueError):
+                continue
+            nd = a.get("node")  # only a hint: the bone is found by name anyway
+            node = nd if isinstance(nd, int) and not isinstance(nd, bool) and 0 <= nd < 1 << 20 else -1
+            if len(pos) != 3 or not all(math.isfinite(x) and abs(x) < 100 for x in pos) or not math.isfinite(r):
+                continue
+            seen.add(a["id"][:32])
+            aa.append({"id": a["id"][:32], "bone": a["bone"][:128], "node": node, "pos": pos,
+                       "r": min(0.5, max(0.003, r))})
+        if aa:
+            out["collider_add"] = aa
     mt = ov.get("materials")
     if isinstance(mt, dict):
         out["materials"] = {str(k): v for k, v in mt.items() if isinstance(v, dict)}
@@ -2432,8 +2497,9 @@ def clean_spring_tree(m, parent, children, cur, jo, we, nb0, log):
 
 
 def build_springs(m, h, parent, children, nb0, M, BP, conv, scale, physics, log,
-                  chain_ov=None, names=None, excluded=None, rest=None):
+                  chain_ov=None, names=None, excluded=None, rest=None, collider_ov=None, collider_add=None):
     chain_ov = chain_ov or {}
+    collider_ov = collider_ov or {}
     excluded = excluded or set()
     rest = rest or {}
     nb = len(parent)
@@ -2583,6 +2649,86 @@ def build_springs(m, h, parent, children, nb0, M, BP, conv, scale, physics, log,
             n_auto += 1
         if n_auto:
             log("  коллайдеры тела построены по форме модели: %d" % n_auto)
+
+    # ---- colliders the user added in the editor: one sphere on a body bone ----
+    # Positions and offsets are stored in the VRM 0.x frame, so a model keeps them when the version is switched;
+    # the VRM 1.0 frame has x and z turned around.
+    ufl = np.array([-1.0, 1.0, -1.0]) if conv(np.ones(3))[0] > 0 else np.ones(3)
+    user_col = {}
+    for a in collider_add or []:
+        cb = a["node"] if 0 <= a["node"] < nb0 and m.bones[a["node"]].name == a["bone"] else \
+            next((i for i in range(nb0) if m.bones[i].name == a["bone"]), -1)
+        if cb < 0:
+            log("  ! добавленный коллайдер «%s»: кости «%s» в модели нет — пропущен" % (a["id"], a["bone"]))
+            continue
+        colliders.append((-2, cb, [(np.asarray(a["pos"], float) * ufl, float(a["r"]))]))
+        user_col[len(colliders) - 1] = a["id"]
+    if user_col:
+        log("  коллайдеры, добавленные вами: %d" % len(user_col))
+
+    # ---- the user's collider edits (editor, "Physics" tab): size, position, removal ----
+    # Ids are stable between conversions: the bone's name and the collider's number on that bone
+    # (added ones: "+" and their own id, so they never shift the numbers of the automatic ones).
+    col_meta = []
+    per_bone = {}
+    all_o = collider_ov.get("*", {})
+    g_scale = float(all_o.get("scale", 1.0))
+    n_off = n_edit = 0
+    for ci, (g, cb, spheres) in enumerate(colliders):
+        if ci in user_col:
+            cid = "+" + user_col[ci]
+        else:
+            k = per_bone.get(cb, 0)
+            per_bone[cb] = k + 1
+            cid = "%s#%d" % (m.bones[cb].name, k)
+        o = collider_ov.get(cid, {})
+        j, part = cb, None
+        bn = (m.bones[cb].name + " " + (m.bones[cb].name_en or "")).lower()
+        for pt, words in (("head", ("頭", "head", "あご", "jaw")), ("neck", ("首", "neck")),
+                          ("legs", ("足", "ひざ", "膝", "leg", "knee", "thigh", "calf", "foot", "toe")),
+                          ("arms", ("腕", "ひじ", "肘", "手", "arm", "elbow", "hand", "shoulder", "肩"))):
+            if inv_h.get(cb) is None and any(w in bn for w in words):
+                part = pt
+                break
+        while j != -1 and part is None:
+            hb = inv_h.get(j)
+            if hb:
+                part = ("head" if hb in ("head", "jaw") or "Eye" in hb else "neck" if hb == "neck"
+                        else "arms" if any(w in hb for w in ("Shoulder", "Arm", "Hand", "Thumb", "Index", "Middle",
+                                                             "Ring", "Little"))
+                        else "legs" if any(w in hb for w in ("Leg", "Foot", "Toes")) else "torso")
+            j = parent[j]
+        meta = {"id": cid, "user": ci in user_col, "node": int(cb), "bone": names[cb] if names else m.bones[cb].name,
+                "human": inv_h.get(cb), "part": part or "other", "auto": g < 0, "n": len(spheres),
+                "radius": float(np.mean([r for _, r in spheres])) if spheres else 0.0,
+                "center": [float(v) for v in np.mean([c for c, _ in spheres], axis=0)] if spheres else [0.0] * 3,
+                "off": bool(o.get("off")), "scale": float(o.get("scale", 1.0)),
+                "dx": float(o.get("dx", 0.0)), "dy": float(o.get("dy", 0.0)), "dz": float(o.get("dz", 0.0))}
+        col_meta.append(meta)
+        meta["node_pos"] = [float(v) for v in BP[cb]]
+        skip = set(o.get("skip") or [])
+        meta["skip"] = sorted(skip)
+        if skip and not meta["off"]:
+            spheres = [sp for k_, sp in enumerate(spheres) if k_ not in skip]
+            meta["sphere_ids"] = [k_ for k_ in range(meta["n"]) if k_ not in skip]
+            if not spheres:
+                meta["off"] = True
+            colliders[ci] = (g, cb, spheres)
+            n_edit += 1
+        else:
+            meta["sphere_ids"] = list(range(meta["n"]))
+        if meta["off"]:
+            colliders[ci] = (g, cb, [])
+            n_off += 1
+            continue
+        sc = g_scale * meta["scale"]
+        d = np.array([meta["dx"], meta["dy"], meta["dz"]]) * ufl
+        if sc != 1.0 or d.any():
+            colliders[ci] = (g, cb, [(np.asarray(c, float) + d, float(r * sc)) for c, r in spheres])
+            n_edit += 1
+    if n_off or n_edit or g_scale != 1.0:
+        log("  коллайдеры по вашим правкам: удалено %d, изменено %d%s" % (
+            n_off, n_edit, (", общий размер ×%.2f" % g_scale) if g_scale != 1.0 else ""))
 
     # ---- chains ----
     roots = sorted(b for b in dyn if parent[b] not in dyn)
@@ -2829,7 +2975,7 @@ def build_springs(m, h, parent, children, nb0, M, BP, conv, scale, physics, log,
         c["id"] = rid
     active = [c for c in chains_rec if c["enabled"]]
 
-    used_colliders = sorted({ci for c in active if c["useColliders"] for ci in c["allowed"]})
+    used_colliders = sorted({ci for c in active if c["useColliders"] for ci in c["allowed"] if colliders[ci][2]})
     remap = {}
     collider_groups = []
     for ci in used_colliders:
@@ -2904,8 +3050,10 @@ def build_springs(m, h, parent, children, nb0, M, BP, conv, scale, physics, log,
                    "branch_of": (m.bones[c["branch_of"]].name if c.get("branch_of") is not None
                                  and c["branch_of"] < nb0 else None)}
                   for c in chains_rec]
-    collider_info = [{"node": int(cb), "spheres": [[float(x) for x in cc] + [r] for cc, r in sp]}
-                     for (g, cb, sp) in colliders]
+    collider_info = col_meta
+    for ci, meta in enumerate(col_meta):
+        meta["group"] = remap.get(ci, -1)  # its colliderGroups index in the file (-1: no chain uses it)
+        meta["spheres"] = [[float(x) for x in cc] + [float(r)] for cc, r in colliders[ci][2]]
     # data for the physics auto-tuner (simulate.py): a linear path per chain + its colliders
     for c, ci in zip(chains_rec, chain_info):
         path_, x = [c["spring_root"]], c["spring_root"]
@@ -3960,7 +4108,8 @@ def convert(src, dst, scale=0.08, tpose=True, spring=True, outline=False,
                  "vis_bones": vis_bones}
         bone_groups, collider_groups, chain_info, collider_info = build_springs(
             m, h, parent, children, nb0, M, BP, conv, scale, physics, log,
-            chain_ov=ov.get("chains"), names=names, excluded=spring_excluded, rest=rest_)
+            chain_ov=ov.get("chains"), names=names, excluded=spring_excluded, rest=rest_,
+            collider_ov=ov.get("colliders"), collider_add=ov.get("collider_add"))
         spring_branches = rest_.get("branches_v1") or {}
 
     # ---------------- VRM extension ----------------
@@ -4054,6 +4203,9 @@ def convert(src, dst, scale=0.08, tpose=True, spring=True, outline=False,
         "humanoid_nodes": {k: int(v) for k, v in h.items()},
         "materials": mat_info,
         "chains": chain_info,
+        "colliders": collider_info,
+        "bones_bp": [[round(float(v), 5) for v in BP[i]] for i in range(len(m.bones))],
+        "bones_src": [b.name for b in m.bones],  # names as in the source model: what added colliders refer to
         "_pivot": [float(v) for v in BP[h["hips"]]] if "hips" in h else [0.0, 1.0, 0.0],
         "morphs": [mo.name for mo in m.morphs if mo.type in (0, 1, 2)],
         "presets": preset_info,

@@ -1,8 +1,8 @@
 """FBX to VRM in a couple of clicks — Astra plugin.
 
-Wraps the mmd2vrm converter (engine/): MMD (.pmx/.pmd), FBX and VRM models become VRM 0.x / 1.0
+Wraps the converter engine (engine/): MMD (.pmx/.pmd), FBX and VRM models become VRM 0.x / 1.0
 avatars. The assistant gets three tools; the full editor (3D preview, physics, materials) opens in the
-user's browser like the stand-alone program.
+user's browser.
 """
 
 import asyncio
@@ -11,8 +11,9 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
-from astra_plugin_sdk import Plugin, tool
+from astra_plugin_sdk import Plugin, tool, ui_call, ui_slot
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE = os.path.join(ROOT, "src", "engine")
@@ -165,6 +166,7 @@ def _convert_sync(src, dst, cfg, vrm_version, use_editor_edits, animations):
     return lines, kw["vrm_version"], edits, anim_files
 
 
+@ui_slot("settings.custom", "editor.html", id="editor", label="$ui.editor.label")
 class FbxToVrmClicks(Plugin):
     """Astra plugin: FBX to VRM in a couple of clicks."""
 
@@ -219,20 +221,60 @@ class FbxToVrmClicks(Plugin):
             "tip": self._t("tip"),
         }
 
-    @tool("Open the full mmd2vrm editor (3D preview, physics, materials, animations) in the "
-          "browser, optionally with a model file already loaded.")
+    @tool("Open the VRM editor (VRM converter: 3D preview, physics, colliders, materials, expressions) in the "
+          "browser, optionally with a model file already loaded. Use when the user asks to open the VRM converter "
+          "or VRM editor.")
     async def open_vrm_editor(self, path: str = ""):
+        return await asyncio.to_thread(self._open_editor, path)
+
+    # the button in this plugin's card (Workshop -> Plugins), see ui/editor.html
+    @ui_call("open_editor")
+    async def ui_open_editor(self, path: str = ""):
+        return await asyncio.to_thread(self._open_editor, path)
+
+    @ui_call("ui_lang")
+    async def ui_lang(self):
+        return {"lang": self._lang()}
+
+    def _open_editor(self, path=""):
         src = _clean_path(path)
         if src and not os.path.isfile(src):
             raise ValueError(self._t("no_file") % path)
         args = [sys.executable, os.path.join(ENGINE, "app.py")] + ([src] if src else [])
-        kw = {"cwd": ENGINE, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-              "stderr": subprocess.DEVNULL}
+        # UTF-8 output and the same import path as this process (numpy, Pillow), whatever Astra's Python is
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
+                   PYTHONPATH=os.pathsep.join([ENGINE] + [p for p in sys.path if p]))
+        log_dir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "mmd2vrm")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "editor.log")
+        try:  # keep the log of an editor that is still open; start over once it grows big
+            big = os.path.getsize(log_path) > 2 << 20
+        except OSError:
+            big = False
+        log = open(log_path, "w" if big else "a", encoding="utf-8")
+        start = log.tell()
+        kw = {"cwd": ENGINE, "env": env, "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
         if os.name == "nt":
             kw["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         else:
             kw["start_new_session"] = True
-        subprocess.Popen(args, **kw)
+        try:
+            proc = subprocess.Popen(args, **kw)
+        finally:
+            log.close()
+        # a start-up failure (missing module, broken Python) would otherwise be silent
+        for _ in range(30):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        if proc.poll() is not None and proc.returncode != 0:
+            try:
+                with open(log_path, encoding="utf-8", errors="replace") as f:
+                    f.seek(start)
+                    tail = f.read()[-1500:]
+            except OSError:
+                tail = ""
+            raise RuntimeError("editor failed to start (code %s): %s" % (proc.returncode, tail.strip()))
         return {"ok": True, "opened": src or self._t("no_model")}
 
     @tool("List the built-in animations that can be saved next to a VRM as .vrma files "

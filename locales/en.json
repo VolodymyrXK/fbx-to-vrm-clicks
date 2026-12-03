@@ -17,5 +17,6 @@
   "config.language.title": "Plugin language (messages to the assistant)",
   "config.language.auto": "Like Astra",
   "config.language.ru": "Русский",
-  "config.language.en": "English"
+  "config.language.en": "English",
+  "ui.editor.label": "3D editor"
 }

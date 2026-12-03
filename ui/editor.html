@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="http://astra-plugin.localhost/bridge/astra-bridge.js"></script>
+<style>
+  :root { color-scheme: normal; }
+  body { color-scheme: light dark; }
+  html, body { background: transparent; margin: 0; }
+  body { font-family: var(--font-sans, system-ui, sans-serif); color: var(--color-text, #ddd); font-size: 13px; }
+  .wrap { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 6px; }
+  .hint { color: var(--color-text-muted, #999); line-height: 1.35; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input { flex: 1; min-width: 180px; padding: 7px 10px; border-radius: var(--radius-md, 8px);
+          border: 1px solid var(--color-border, #444); background: transparent; color: inherit; font: inherit; }
+  button { padding: 7px 14px; border-radius: var(--radius-md, 8px); border: 0; cursor: pointer; font: inherit; font-weight: 600;
+           background: var(--color-accent, #7c5cff); color: #fff; }
+  button:disabled { opacity: .6; cursor: default; }
+  .status { min-height: 1.2em; color: var(--color-text-muted, #999); }
+  .status.err { color: #ff6b6b; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hint" id="hint"></div>
+  <div class="row">
+    <button id="open"></button>
+    <input id="path" type="text" spellcheck="false">
+  </div>
+  <div class="status" id="status"></div>
+</div>
+<script>
+  // Texts come from the plugin itself, so they follow its "Plugin language" setting.
+  const T = {
+    ru: { open: 'Открыть 3D-редактор', path: 'Файл модели (необязательно), например D:\\models\\Kei.fbx',
+          hint: 'Точная настройка физики, коллайдеров, материалов и выражений. Настройки сохраняются для модели и применяются при следующей конвертации.',
+          opened: 'Редактор открывается в браузере…', error: 'Не удалось открыть редактор' },
+    en: { open: 'Open 3D editor', path: 'Model file (optional), e.g. D:\\models\\Kei.fbx',
+          hint: 'Fine-tune physics, colliders, materials and expressions. Settings are saved for the model and used by the next conversion.',
+          opened: 'The editor is opening in your browser…', error: 'Could not open the editor' },
+  };
+  let t = T.ru;
+  const $ = (id) => document.getElementById(id);
+  function paint() { $('open').textContent = t.open; $('path').placeholder = t.path; $('hint').textContent = t.hint; }
+  paint();
+  (async () => {
+    try { const r = await astra.callBackend('ui_lang', {}); if (r && T[r.lang]) { t = T[r.lang]; paint(); } } catch (e) {}
+  })();
+  $('open').addEventListener('click', async () => {
+    const st = $('status'); st.className = 'status'; st.textContent = t.opened; $('open').disabled = true;
+    try {
+      await astra.callBackend('open_editor', { path: $('path').value.trim() });
+    } catch (e) {
+      st.className = 'status err'; st.textContent = t.error + ': ' + (e && e.message ? e.message : e);
+    } finally {
+      setTimeout(() => { $('open').disabled = false; }, 3000);
+    }
+  });
+</script>
+</body>
+</html>
