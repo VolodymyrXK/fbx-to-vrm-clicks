@@ -233,7 +233,7 @@ for (const btn of document.querySelectorAll('#anim button[data-anim]')) btn.oncl
 $('#animSel').onchange = (e) => { if (e.target.value) playBuiltin(e.target.value); };
 $('#btnResetPhys').onclick = () => { app.vrm?.springBoneManager?.reset(); app.orig?.springBoneManager?.reset(); };
 $('#showJoints').onchange = (e) => jointHelpers.visible = e.target.checked;
-$('#showColliders').onchange = (e) => colliderHelpers.visible = e.target.checked;
+$('#showColliders').onchange = (e) => { colliderHelpers.visible = e.target.checked; if (e.isTrusted) app.colShownByTab = false; };
 
 // ------------------------------------------------------------------ loading
 async function loadVRM(fit) {
@@ -682,15 +682,17 @@ canvas.addEventListener('pointerup', e => {
     if (b) selectBoneNode(b); else select(null);
     return;
   }
-  if (app.tab === 'physics' && app.colAdd) {
+  if (app.tab === 'colliders' && app.colAdd) {
     if (hit) colAddAt(hit, ray); else toast('Мимо модели — кликните по телу. Esc — отмена.', true);
     return;
   }
-  if (app.tab === 'physics' && $('#showColliders').checked) {
-    // colliders are shown: a click on one of their spheres picks exactly that collider (it is inside the body,
-    // so the surface in front of it does not count)
+  if (app.tab === 'colliders') {
+    // the Colliders tab: a click on a sphere picks exactly that collider (it is inside the body,
+    // so the surface in front of it does not count); other tabs never pick colliders
+    if (!$('#showColliders').checked) return;  // hidden colliders are neither shown nor picked
     const ch = colliderAt(ray);
-    if (ch) { pickCollider(ch.id, ch.k); return; }
+    if (ch) pickCollider(ch.id, ch.k); else { app.colSel = null; app.colSph = null; renderPanel(); }
+    return;
   }
   if (app.tab === 'physics') {
     // a joint dot counts only when it is not hidden behind the surface that was clicked
@@ -970,7 +972,7 @@ function stepState(tab) {
   const is = issues().filter(x => x.tab === tab);
   if (is.some(x => x.bad)) return 'bad';
   if (is.length) return 'warn';
-  return (tab === 'more' || tab === 'wardrobe') ? '' : 'ok';
+  return (tab === 'more' || tab === 'wardrobe' || tab === 'colliders') ? '' : 'ok';
 }
 function issuesBar() {
   const is = issues(); if (!is.length) return null;
@@ -986,7 +988,13 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { setTa
 function setTab(tab) {
   if (tab === 'settings' || tab === 'log') tab = 'more';
   const prev = app.tab;
-  if (app.colAdd && tab !== 'physics') { app.colAdd = false; canvas.style.cursor = ''; }
+  if (app.colAdd && tab !== 'colliders') { app.colAdd = false; canvas.style.cursor = ''; }
+  if (tab === 'colliders' && prev !== 'colliders') {  // editing colliders = seeing them
+    app.colOpen = true;
+    const sc = $('#showColliders'); if (!sc.checked) { sc.checked = true; sc.dispatchEvent(new Event('change')); app.colShownByTab = true; }
+  } else if (prev === 'colliders' && tab !== 'colliders' && app.colShownByTab) {
+    const sc = $('#showColliders'); sc.checked = false; sc.dispatchEvent(new Event('change')); app.colShownByTab = false;
+  }
   app.tab = tab; renderTabs(); renderPanel(); applyTabView(prev);
 }
 
@@ -1113,7 +1121,7 @@ function renderPanel() {
     if (app.tab === 'more') P.append(...settingsPanel());
     return;
   }
-  const f = { parts: partsPanel, physics: physicsPanel, bones: bonesPanel, expr: exprPanel,
+  const f = { parts: partsPanel, physics: physicsPanel, colliders: collidersPanel, bones: bonesPanel, expr: exprPanel,
               more: morePanel }[app.tab] || partsPanel;
   const ib = issuesBar(); if (ib) P.append(ib);
   P.append(...f().filter(Boolean));
@@ -1787,7 +1795,7 @@ function sphereWorld(o, local) {  // -> [center, radius] in the scene
 }
 function updateColSel() {
   colSelHelpers.visible = false;
-  if (app.tab !== 'physics' || !app.colSel || !app.info?.colliders) return;
+  if (app.tab !== 'colliders' || !$('#showColliders').checked || !app.colSel || !app.info?.colliders) return;
   const c = app.info.colliders.find(x => x.id === app.colSel);
   if (!c || c.off) return;
   const sps = colSpheres(c);
@@ -1823,7 +1831,7 @@ function colliderAt(rayIn) {
 }
 function pickCollider(id, k) {
   app.colOpen = true; app.colSel = id; app.colSph = k;
-  if (app.tab !== 'physics') { app.tab = 'physics'; }
+  if (app.tab !== 'colliders') { setTab('colliders'); return void requestAnimationFrame(() => document.querySelector('#panel .colrow.sel')?.scrollIntoView({ block: 'center' })); }
   renderPanel();
   requestAnimationFrame(() => document.querySelector('#panel .colrow.sel')?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
 }
@@ -1833,15 +1841,17 @@ function colName(id) {
   if (c.user) return '➕ ' + (c.human ? hbLabel(c.human) : ru(c.bone)) + ' · ваш ' + (C.filter(x => x.user).indexOf(c) + 1);
   return (c.human ? hbLabel(c.human) : ru(c.bone)) + (C.filter(x => x.bone === c.bone).length > 1 ? ' · ' + (+c.id.split('#').pop() + 1) : '');
 }
+function collidersPanel() {
+  app.colOpen = true;
+  return [collidersSection(),
+    h('div', { class: 'row' }, check('⇆ Менять левую и правую сторону вместе', mirrorEdits, (v) => { mirrorEdits = v; renderPanel(); }))];
+}
 function collidersSection() {
   const C = app.info.colliders || [];
   const ovs = app.settings.colliders || {};
   const nOff = C.filter(c => c.off).length, nEd = Object.keys(ovs).filter(k => k !== '*').length;
-  const det = h('details', { class: 'sec', open: !!app.colOpen, ontoggle: (e) => {
-    app.colOpen = e.target.open;
-    const sc = $('#showColliders');  // editing colliders = seeing them; and clicks on them pick them
-    if (e.target.open && !sc.checked) { sc.checked = true; sc.dispatchEvent(new Event('change')); }
-  } },
+  // the checkbox under the model is the user's: it is switched on once when the tab is opened (setTab), never here
+  const det = h('details', { class: 'sec', open: !!app.colOpen, ontoggle: (e) => { app.colOpen = e.target.open; } },
     h('summary', {}, `🛡 Коллайдеры — чем тело отталкивает волосы и одежду (${C.length}${nOff ? `, удалено ${nOff}` : ''})`));
   if (!C.length && !(app.info.chains || []).length) { det.append(h('div', { class: 'muted' }, 'Коллайдеров нет: у модели нет физики волос и одежды.')); return det; }
   det.append(h('div', { class: 'note' }, 'Программа сама ставит «шарики» на тело. Здесь их можно уменьшить, увеличить, сдвинуть или удалить. ' +
@@ -1884,7 +1894,7 @@ function collidersSection() {
         slider('Вниз / вверх', o.dy ?? 0, -0.15, 0.15, 0.002, (v) => { colSet(c.id, 'dy', v); colEdited(c.id); }, cmFmt, { lo: 'вниз', hi: 'вверх' }),
         slider('Назад / вперёд', -(o.dz ?? 0), -0.15, 0.15, 0.002, (v) => { colSet(c.id, 'dz', -v); colEdited(c.id); }, cmFmt, { lo: 'назад', hi: 'вперёд' }),
         c.group < 0 ? h('div', { class: 'note' }, 'Этот коллайдер сейчас не использует ни одна цепочка — правки на модели не будут видны.') : null,
-        colMirror(c.id) ? h('div', { class: 'note' }, `⇆ Размер и положение меняются и у парного «${colName(colMirror(c.id))}» (галочка «Менять левую и правую сторону вместе» ниже). Удаление — только у этого.`) : null,
+        colMirror(c.id) ? h('div', { class: 'note' }, `⇆ Размер и положение меняются и у парного «${colName(colMirror(c.id))}» (галочка «Менять левую и правую сторону вместе» внизу). Удаление — только у этого.`) : null,
         c.n > 1 ? h('div', { class: 'row sph' }, h('label', {}, 'Шары'),
           ...[...Array(c.n).keys()].map(k => {
             const gone = (o.skip || []).includes(k);
@@ -1930,9 +1940,8 @@ function physicsPanel() {
   } }, '🤖 Автоподбор физики')));
   out.push(h('details', { class: 'sec help' }, h('summary', {}, 'Волосы или юбка проходят сквозь тело?'),
     h('div', { class: 'note' }, '1) Нажмите «🤖 Автоподбор физики». 2) Включите «коллайдеры» внизу экрана — увидите, чем тело отталкивает пряди. ' +
-      '3) Выберите прядь и увеличьте «Толщина пряди» — она будет держаться дальше от тела. 4) Проверьте кнопками «Идёт» и «Кружится».'),
+      '3) Выберите прядь и увеличьте «Толщина пряди» — она будет держаться дальше от тела. 4) Проверьте кнопками «Идёт» и «Кружится». Сами шарики настраиваются на вкладке «🛡 Коллайдеры».'),
     h('div', { class: 'btns' }, h('button', { onclick: () => { const c = $('#showColliders'); c.checked = !c.checked; c.dispatchEvent(new Event('change')); } }, 'Показать / скрыть коллайдеры'))));
-  out.push(collidersSection());
   out.push(h('div', { class: 'row' }, check('⇆ Менять левую и правую сторону вместе', mirrorEdits, (v) => { mirrorEdits = v; })));
   out.push(h('div', { class: 'note' }, 'Кликните по волосам, юбке или хвосту на модели — цепочка подсветится и откроется в списке. Пряди одной причёски собраны в группы.'));
   if (!I.chains?.length) { out.push(h('div', { class: 'muted' }, 'В модели нет физики.')); return out; }
